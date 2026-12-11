@@ -5,10 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build"
+    "build": "tsc -b && vite build && vite build --config vite.voice.config.ts",
+    "build:voice-widget": "vite build --config vite.voice.config.ts"
   },
   "dependencies": {
     "@vitejs/plugin-react": "^4.3.4",
+    "livekit-client": "^2.23.0",
     "qrcode.react": "^4.2.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

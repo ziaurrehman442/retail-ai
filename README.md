@@ -146,11 +146,143 @@ headers required by the standalone widget.
 Business information stays server-side and is sent as context to the small
 model at answer time; this is retrieval, not model fine-tuning.
 
+## Voice assistant
+
+The website widget and signed-in dashboard chat preview can start a live voice conversation. It uses the
+browser microphone, a self-hosted LiveKit media server, the local Ollama model,
+and a self-hosted Speaches service for speech recognition and voice generation.
+Silero voice detection lets the assistant answer after a short pause and stop
+speaking when the caller interrupts. Audio is processed by the services you
+host; this setup does not save call recordings.
+
+The current voice stack is deployed with Docker Compose on Ubuntu or Docker
+Desktop. For local Windows testing, start Docker Desktop and make sure its
+Linux engine is running. In `.env`, set `LIVEKIT_PUBLIC_URL=ws://localhost:7880`,
+`LIVEKIT_NODE_IP` to the host machine's LAN IPv4 address from `ipconfig`, and
+provide separate, strong values for `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`.
+Local LiveKit mode advertises that LAN address and does not use a public STUN
+server. Keep `NIMBUS_ENV=development` for local testing. For a public HTTPS
+deployment, configure a public address and secure signaling separately.
+Public deployments should use the reachable `wss://` address and set
+`NIMBUS_ENV=production`, `NIMBUS_SECRET_KEY`, and
+`NIMBUS_COOKIE_SECURE=true`. The Compose stack uses a persistent Docker volume
+for SQLite; back up and migrate an existing `nimbus.sqlite3` database into
+that volume before switching an existing installation. Then run:
+
+```powershell
+docker compose -f docker-compose.voice.yml up --build -d
+```
+
+The standard stack uses CPU inference for the Ubuntu server. On a Windows
+machine with Docker Desktop NVIDIA GPU support configured, use the GPU override:
+
+```powershell
+docker compose -f docker-compose.voice.yml -f docker-compose.voice.gpu.yml up --build -d
+```
+
+Use `LIVEKIT_PUBLIC_URL=ws://localhost:7880` for local testing. The Compose
+dashboard is available at `http://127.0.0.1:5001` so it can run alongside a
+locally started app on port 5000. Public deployments need HTTPS/WSS termination
+and the configured LiveKit UDP media port range (40000-40100) open in the
+firewall; increase the matching LiveKit range and Compose mapping for higher
+concurrency. The SIP service is optional and starts only with the `phone` profile. It uses
+UDP/TCP 5060 and UDP 10000-10100 by default;
+increase the matching `rtp_port` range and port mapping for more concurrent
+phone calls. Do not expose the Ollama, Speaches, or Redis ports publicly.
+
+Start the optional SIP gateway when configuring telephone calls:
+
+```powershell
+docker compose -f docker-compose.voice.yml --profile phone up -d
+```
+
+Ollama, LiveKit, speech recognition, and speech synthesis run on your machine;
+there are no per-call AI service charges. Docker images and the AI model files
+are free to download, but the initial setup needs an internet connection and
+disk space. Once downloaded, inference can run offline. Electricity and your
+own hardware are still required. Email OTP requires an SMTP provider; for
+private local testing without email, set `NIMBUS_ALLOW_CONSOLE_OTP=true` in
+`.env` and use the code printed in the web container logs.
+
+The first speech-model request downloads model files and can take a while.
+After the services start, open `http://127.0.0.1:5001`, sign in, go to
+**Knowledge base**, save business information, and click **Start voice call**
+in **Preview your assistant**. Allow microphone access when prompted. You can
+check startup with `docker compose -f docker-compose.voice.yml ps` and view
+service errors with `docker compose -f docker-compose.voice.yml logs -f`.
+
+The default speech-to-text model supports English and Urdu recognition. The
+default Kokoro voice is English; choose a locally hosted TTS model and voice
+that support Urdu if spoken Urdu output is required. `VOICE_TTS_URL`,
+`VOICE_TTS_MODEL`, and `VOICE_TTS_VOICE` configure that choice, allowing a
+separate self-hosted Urdu-capable, OpenAI-compatible TTS service. Speech
+quality and response latency
+depend on the selected models and available CPU/GPU resources; the Ubuntu
+Compose profile uses CPU inference by default.
+
+The existing one-line `widget.js` embed includes a **Start voice call** control,
+so it can be installed on any website that allows custom scripts. In the
+dashboard, go to **Knowledge base**, save business information, and use
+**Start voice call** in the assistant preview to test it.
+The browser must grant microphone access, and browsers require HTTPS (except
+for localhost). Voice sessions count against the website owner's existing
+monthly request allowance.
+
+For an existing phone number, the carrier or PBX must provide SIP trunking or
+call forwarding to a SIP trunk. The Compose stack includes the LiveKit SIP
+gateway. Add a public DNS name for the SIP gateway, configure the carrier to
+forward the number's calls there, and create an inbound trunk and dispatch rule
+in LiveKit. For example, create an inbound trunk JSON file with your own E.164
+number and the provider's supported authentication or IP allowlist:
+
+```json
+{
+  "trunk": {
+    "name": "Nexa support line",
+    "numbers": ["+12025550123"],
+    "allowed_addresses": ["YOUR_PROVIDER_SIP_IP_OR_CIDR"]
+  }
+}
+```
+
+Run `lk sip inbound create inbound-trunk.json`, then use the returned trunk ID
+and the website ID shown in the dashboard to create a dispatch rule:
+
+```json
+{
+  "dispatch_rule": {
+    "name": "Nexa website support",
+    "trunk_ids": ["YOUR_INBOUND_TRUNK_ID"],
+    "rule": {
+      "dispatch_rule_individual": {
+        "room_prefix": "nexa-call-"
+      }
+    },
+    "room_config": {
+      "agents": [{
+        "agent_name": "nexa-voice",
+        "metadata": "{\"site_id\":\"YOUR_WEBSITE_ID\"}"
+      }]
+    }
+  }
+}
+```
+
+Run `lk sip dispatch create dispatch-rule.json`. Use the exact signaling
+addresses and authentication requirements supplied by your carrier; replace
+all example values, and never commit credentials. The individual dispatch
+rule creates a separate call room, but LiveKit may include caller numbers in
+room names/logs; review its privacy implications before enabling phone calls.
+Carrier setup and caller-ID authorization are provider-specific; entering a
+phone number alone cannot connect it. Phone trunk provisioning and outbound
+phone dialing are not yet managed from the customer dashboard.
+
 ## Environment reference
 
 See `.env.example` for SMTP settings, the admin email, `NIMBUS_SECRET_KEY`,
 `NIMBUS_DB_PATH`, `NIMBUS_PUBLIC_URL`, `NIMBUS_COOKIE_SECURE`,
-`NIMBUS_FREE_REQUESTS_PER_MONTH`, `OLLAMA_URL`, and `OLLAMA_MODEL`.
+`NIMBUS_FREE_REQUESTS_PER_MONTH`, `OLLAMA_URL`, `OLLAMA_MODEL`, and voice
+service settings.
 Set `NIMBUS_COOKIE_SECURE=true` when serving the dashboard over HTTPS.
 
 For production, set `NIMBUS_ENV=production`, use a stable random

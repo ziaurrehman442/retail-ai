@@ -1,0 +1,140 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NIMBUS_DB_PATH: /data/nimbus.sqlite3
+      LIVEKIT_PUBLIC_URL: ${LIVEKIT_PUBLIC_URL:?Set LIVEKIT_PUBLIC_URL to the public wss URL}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?Set a unique LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?Set a strong LIVEKIT_API_SECRET}
+      VOICE_AGENT_NAME: nexa-voice
+      OLLAMA_URL: http://ollama:11434
+    ports:
+      - "127.0.0.1:5001:5000"
+    volumes:
+      - nimbus_data:/data
+    depends_on:
+      livekit:
+        condition: service_started
+
+  voice-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: voice-agent
+    restart: unless-stopped
+    command: ["python", "voice_agent/agent.py", "start"]
+    env_file:
+      - .env
+    environment:
+      NIMBUS_DB_PATH: /data/nimbus.sqlite3
+      LIVEKIT_URL: ws://livekit:7880
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?Set a unique LIVEKIT_API_KEY}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?Set a strong LIVEKIT_API_SECRET}
+      VOICE_AGENT_NAME: nexa-voice
+      VOICE_SPEECH_URL: http://speaches:8000/v1
+      OLLAMA_URL: http://ollama:11434
+    volumes:
+      - nimbus_data:/data
+    depends_on:
+      livekit:
+        condition: service_started
+      speaches:
+        condition: service_started
+      ollama-model:
+        condition: service_completed_successfully
+
+  livekit:
+    image: livekit/livekit-server:latest
+    restart: unless-stopped
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        log_level: info
+        rtc:
+          tcp_port: 7881
+          port_range_start: 40000
+          port_range_end: 40100
+          use_external_ip: false
+          node_ip: ${LIVEKIT_NODE_IP:?Set LIVEKIT_NODE_IP to the local machine IPv4 address}
+        redis:
+          address: redis:6379
+        keys:
+          "${LIVEKIT_API_KEY:?Set a unique LIVEKIT_API_KEY}": "${LIVEKIT_API_SECRET:?Set a strong LIVEKIT_API_SECRET}"
+    ports:
+      - "127.0.0.1:7880:7880/tcp"
+      - "127.0.0.1:7881:7881/tcp"
+      - "40000-40100:40000-40100/udp"
+    depends_on:
+      redis:
+        condition: service_started
+
+  livekit-sip:
+    profiles: ["phone"]
+    image: livekit/sip:latest
+    restart: unless-stopped
+    environment:
+      SIP_CONFIG_BODY: |
+        api_key: "${LIVEKIT_API_KEY:?Set a unique LIVEKIT_API_KEY}"
+        api_secret: "${LIVEKIT_API_SECRET:?Set a strong LIVEKIT_API_SECRET}"
+        ws_url: "ws://livekit:7880"
+        redis:
+          address: "redis:6379"
+        sip_port: 5060
+        rtp_port: 10000-10100
+        use_external_ip: false
+        node_ip: ${LIVEKIT_NODE_IP:?Set LIVEKIT_NODE_IP to the local machine IPv4 address}
+        logging:
+          level: info
+    ports:
+      - "5060:5060/udp"
+      - "5060:5060/tcp"
+      - "10000-10100:10000-10100/udp"
+    depends_on:
+      livekit:
+        condition: service_started
+      redis:
+        condition: service_started
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - livekit_redis:/data
+
+  speaches:
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    restart: unless-stopped
+    volumes:
+      - speech_models:/home/ubuntu/.cache/huggingface/hub
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+
+  ollama-model:
+    image: ollama/ollama:latest
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "until ollama list >/dev/null 2>&1; do sleep 2; done; ollama pull \"$${OLLAMA_MODEL:-qwen2.5:3b}\""
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
+    depends_on:
+      ollama:
+        condition: service_started
+    restart: "no"
+
+volumes:
+  nimbus_data:
+  livekit_redis:
+  speech_models:
+  ollama_models:

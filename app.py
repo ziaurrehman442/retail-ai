@@ -680,7 +680,8 @@ def load_user_and_validate_csrf():
         request.path.startswith("/api/")
         and request.method in {"POST", "PUT", "PATCH", "DELETE"}
         and request.path not in {
-            "/api/auth/request-otp", "/api/auth/verify-otp", "/api/chat"
+            "/api/auth/request-otp", "/api/auth/verify-otp", "/api/chat",
+            "/api/voice/token"
         }
     ):
         expected = session.get("csrf_token", "")
@@ -867,6 +868,20 @@ def request_otp():
     ).hexdigest()
     with connect_db() as connection:
         connection.execute("DELETE FROM login_codes WHERE created_at < datetime('now', '-1 day')")
+        recently_sent = connection.execute(
+            """
+            SELECT 1 FROM login_codes
+            WHERE email = ? AND created_at >= datetime('now', '-60 seconds')
+            LIMIT 1
+            """,
+            (email,),
+        ).fetchone()
+        if recently_sent:
+            return jsonify(
+                ok=True,
+                message="A sign-in code was sent recently. Check your inbox and spam folder; your existing code is still valid.",
+            )
+
         email_count = connection.execute(
             """
             SELECT COUNT(*) FROM login_codes
@@ -881,15 +896,7 @@ def request_otp():
             """,
             (request_ip_hash,),
         ).fetchone()[0]
-        recently_sent = connection.execute(
-            """
-            SELECT 1 FROM login_codes
-            WHERE email = ? AND created_at >= datetime('now', '-60 seconds')
-            LIMIT 1
-            """,
-            (email,),
-        ).fetchone()
-        if email_count >= 5 or ip_count >= 20 or recently_sent:
+        if email_count >= 5 or ip_count >= 20:
             return jsonify(error="Please wait before requesting another sign-in code."), 429
 
     code = f"{secrets.randbelow(1_000_000):06d}"
@@ -978,7 +985,9 @@ def logout():
 def add_public_widget_headers(response):
     if request.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
-    if request.path.startswith("/api/public/") or request.path == "/api/chat":
+    if request.path.startswith("/api/public/") or request.path in {
+        "/api/chat", "/api/voice/token"
+    } or request.path == "/voice-widget.js":
         response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
@@ -1077,6 +1086,11 @@ def frontend_assets(filename):
 @app.get("/widget.js")
 def website_widget():
     return send_from_directory(FRONTEND_STATIC, "widget.js")
+
+
+@app.get("/voice-widget.js")
+def website_voice_widget():
+    return send_from_directory(FRONTEND_DIST, "voice-widget.js")
 
 
 @app.get("/api/sites")
@@ -1944,6 +1958,110 @@ def chat():
             "X-Nexa-Requests-Limit": str(limit) if limit is not None else "unlimited",
         },
     )
+
+
+@app.route("/api/voice/token", methods=["POST", "OPTIONS"])
+def create_voice_token():
+    if request.method == "OPTIONS":
+        return "", 204
+
+    payload = request.get_json(silent=True) or {}
+    site_id = str(payload.get("site_id", "")).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", site_id):
+        return jsonify(error="This website assistant could not be found."), 404
+
+    site = get_site(site_id)
+    if not site:
+        return jsonify(error="This website assistant could not be found."), 404
+    if not site["knowledge"].strip():
+        return jsonify(error="Add business information before starting a voice call."), 400
+    if not site["owner_id"]:
+        return jsonify(error="This assistant is not assigned to an account yet."), 409
+
+    origin = request.headers.get("Origin", "")
+    if g.user:
+        if site["owner_id"] != g.user["id"]:
+            return jsonify(error="This website assistant could not be found."), 404
+        expected_csrf = session.get("csrf_token", "")
+        supplied_csrf = request.headers.get("X-CSRF-Token", "")
+        if not expected_csrf or not secrets.compare_digest(expected_csrf, supplied_csrf):
+            return jsonify(error="Your security token expired. Please reload and sign in again."), 403
+
+    livekit_url = os.environ.get("LIVEKIT_PUBLIC_URL", "").strip()
+    livekit_api_key = os.environ.get("LIVEKIT_API_KEY", "").strip()
+    livekit_api_secret = os.environ.get("LIVEKIT_API_SECRET", "").strip()
+    if not all((livekit_url, livekit_api_key, livekit_api_secret)):
+        return jsonify(error="Voice calling is not configured on this service yet."), 503
+
+    website = site.get("website", "").strip()
+    if not g.user and origin and origin != "null" and website:
+        website_url = website if "://" in website else f"https://{website}"
+        try:
+            allowed_host = urlsplit(website_url).hostname
+            origin_host = urlsplit(origin).hostname
+        except ValueError:
+            return jsonify(error="Voice calls are not enabled for this website origin."), 403
+        if not allowed_host or not origin_host or origin_host.lower() != allowed_host.lower():
+            return jsonify(error="Voice calls are not enabled for this website origin."), 403
+
+    try:
+        request_id, _usage, _limit, block_reason = start_chat_request(
+            site, secrets.token_urlsafe(24)
+        )
+    except RuntimeError as error:
+        app.logger.error("Could not apply account limits to voice site %s: %s", site_id, error)
+        return jsonify(error="Voice calling is temporarily unavailable."), 503
+    if block_reason == "suspended":
+        return jsonify(error="This account is not active."), 403
+    if block_reason == "monthly_limit":
+        return jsonify(error="This account has reached its monthly request limit."), 429
+    if block_reason:
+        return jsonify(error="Voice calling is not available for this account."), 403
+
+    started_at = time.perf_counter()
+    try:
+        from datetime import timedelta
+
+        from livekit import api
+
+        room_name = f"nexa-{site_id[:20]}-{uuid.uuid4().hex}"
+        dispatch_metadata = json.dumps(
+            {"site_id": site_id, "request_id": request_id},
+            separators=(",", ":"),
+        )
+        dispatch_name = os.environ.get("VOICE_AGENT_NAME", "nexa-voice").strip()
+        token = (
+            api.AccessToken(livekit_api_key, livekit_api_secret)
+            .with_identity(f"visitor-{uuid.uuid4().hex}")
+            .with_name("Website visitor")
+            .with_ttl(timedelta(hours=1))
+            .with_grants(
+                api.VideoGrants(
+                    room_join=True,
+                    room=room_name,
+                    can_publish=True,
+                    can_subscribe=True,
+                    can_publish_data=False,
+                )
+            )
+            .with_room_config(
+                api.RoomConfiguration(
+                    agents=[
+                        api.RoomAgentDispatch(
+                            agent_name=dispatch_name,
+                            metadata=dispatch_metadata,
+                        )
+                    ]
+                )
+            )
+            .to_jwt()
+        )
+    except Exception:
+        finish_request(request_id, "failed", started_at)
+        app.logger.exception("Could not create a LiveKit voice session.")
+        return jsonify(error="A voice call could not be started. Please try again later."), 503
+
+    return jsonify(url=livekit_url, token=token)
 
 
 if __name__ == "__main__":

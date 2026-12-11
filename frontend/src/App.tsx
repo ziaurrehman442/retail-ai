@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Markdown } from "./Markdown";
 import { AuthScreen, type AuthUser } from "./AuthScreen";
 import { AdminPanel } from "./AdminPanel";
@@ -79,7 +79,50 @@ function Chat({
 }) {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const voiceCall = useRef<{ stop: () => Promise<void> } | null>(null);
+  const [voiceActive, setVoiceActive] = useState(false);
+  const [voiceBusy, setVoiceBusy] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState("");
   const ready = Boolean(knowledge.trim());
+
+  useEffect(() => () => {
+    if (voiceCall.current) void voiceCall.current.stop();
+  }, []);
+
+  async function toggleVoiceCall() {
+    if (voiceCall.current) {
+      await voiceCall.current.stop();
+      voiceCall.current = null;
+      setVoiceActive(false);
+      setVoiceStatus("Call ended");
+      return;
+    }
+    if (voiceBusy || !ready) return;
+    setVoiceBusy(true);
+    setVoiceStatus("Requesting microphone access...");
+    try {
+      const voiceWidget = await import("./voice-widget");
+      const call = await voiceWidget.startVoiceCall(
+        site.id,
+        window.location.origin,
+        document.body,
+        (status) => {
+          setVoiceStatus(status);
+          if (status === "Call ended") {
+            voiceCall.current = null;
+            setVoiceActive(false);
+          }
+        },
+        csrfToken,
+      );
+      voiceCall.current = call;
+      setVoiceActive(true);
+    } catch (error) {
+      setVoiceStatus(error instanceof Error ? error.message : "Could not start the voice call.");
+    } finally {
+      setVoiceBusy(false);
+    }
+  }
 
   async function send(question: string) {
     const text = question.trim();
@@ -156,6 +199,7 @@ function Chat({
         {messages.length === 1 && ready && <div className="quick-questions"><button onClick={() => void send("What does your business do?")}>What do you offer?</button><button onClick={() => void send("What are your business hours?")}>Opening hours</button></div>}
       </div>
       <form className="chat-input" onSubmit={submit}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder={ready ? "Ask in English or Urdu..." : "Add business details to chat"} aria-label="Ask the assistant" disabled={!ready || busy} /><button aria-label="Send message" disabled={!ready || busy || !input.trim()}><Icon name="send" /></button></form>
+      <div className="preview-voice-control"><button type="button" onClick={() => void toggleVoiceCall()} disabled={!ready || voiceBusy}>{voiceActive ? "End voice call" : voiceBusy ? "Connecting..." : "Start voice call"}</button><span role="status" aria-live="polite">{voiceStatus}</span></div>
       <div className="powered-by">POWERED BY <b>nexa</b> ✦</div>
     </div>
   );

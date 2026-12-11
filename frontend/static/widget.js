@@ -53,6 +53,10 @@
       .composer input:focus{border-color:#a899ed;box-shadow:0 0 0 3px #f1edff}
       .composer button{width:40px;height:40px;border:0;border-radius:10px;background:#725be0;color:#fff;cursor:pointer;font-size:18px}
       .composer button:disabled{background:#d9d5ea;cursor:default}
+      .voice-control{display:flex;align-items:center;gap:9px;padding:0 12px 8px;color:#77748a;font-size:11px}
+      .voice-call{padding:8px 11px;border:1px solid #e7e2f6;border-radius:8px;background:#f7f5ff;color:#5c46c7;cursor:pointer;font-size:11px;font-weight:700}
+      .voice-call:disabled{opacity:.6;cursor:wait}
+      .voice-audio{display:none}
       .powered{flex:none;padding:0 0 10px;text-align:center;color:#aaa9b5;font-size:8px;letter-spacing:1px}
       .powered b{color:#747087;font-size:10px}
       .dots{display:inline-flex;gap:4px;align-items:center;height:12px}
@@ -66,6 +70,7 @@
     <section class="panel" role="dialog" aria-label="Customer support chat" aria-modal="false">
       <header class="head"><span class="logo">✳</span><div class="title"><span class="business">AI assistant</span><span class="online"><i></i> Online · usually replies instantly</span></div><button class="close" aria-label="Close chat">×</button></header>
       <div class="messages" aria-live="polite"><div class="day">TODAY</div></div>
+      <div class="voice-control"><button class="voice-call" type="button">Start voice call</button><span class="voice-status" role="status" aria-live="polite"></span><span class="voice-audio"></span></div>
       <form class="composer"><input aria-label="Your message" placeholder="Ask in English or Urdu..." maxlength="4000" autocomplete="off"><button aria-label="Send message" disabled>➤</button></form>
       <div class="powered">POWERED BY <b>nexa</b> ✦</div>
     </section>`;
@@ -77,7 +82,11 @@
   const input = shadow.querySelector(".composer input");
   const send = shadow.querySelector(".composer button");
   const messagesNode = shadow.querySelector(".messages");
+  const voiceButton = shadow.querySelector(".voice-call");
+  const voiceStatus = shadow.querySelector(".voice-status");
+  const voiceAudio = shadow.querySelector(".voice-audio");
   const history = [];
+  let activeCall = null;
   let busy = false;
   let visitorId;
   try {
@@ -356,12 +365,59 @@
 
   launcher.addEventListener("click", () => {
     const open = !panel.classList.contains("open");
+    if (!open) void endVoiceCall();
     panel.classList.toggle("open", open);
     launcher.setAttribute("aria-expanded", String(open));
     launcher.setAttribute("aria-label", open ? "Close chat" : "Open chat with our assistant");
     if (open) input.focus();
   });
   close.addEventListener("click", () => launcher.click());
+  voiceButton.addEventListener("click", () => {
+    if (activeCall) {
+      void endVoiceCall();
+      return;
+    }
+    void (async () => {
+      voiceButton.disabled = true;
+      voiceStatus.textContent = "Requesting microphone access…";
+      try {
+        const voiceWidget = await import(`${apiBase}/voice-widget.js`);
+        activeCall = await voiceWidget.startVoiceCall(
+          siteId,
+          apiBase,
+          voiceAudio,
+          (status) => {
+            voiceStatus.textContent = status;
+            if (status === "Call ended") {
+              activeCall = null;
+              voiceButton.textContent = "Start voice call";
+            }
+          },
+        );
+        voiceButton.textContent = "End voice call";
+      } catch (error) {
+        voiceStatus.textContent = error instanceof Error
+          ? error.message
+          : "A voice call could not be started.";
+      } finally {
+        voiceButton.disabled = false;
+      }
+    })();
+  });
+  async function endVoiceCall() {
+    if (!activeCall) return;
+    voiceButton.disabled = true;
+    try {
+      await activeCall.stop();
+    } catch (error) {
+      console.error("Nexa voice call could not close cleanly.", error);
+    } finally {
+      activeCall = null;
+      voiceButton.textContent = "Start voice call";
+      voiceStatus.textContent = "";
+      voiceButton.disabled = false;
+    }
+  }
   input.addEventListener("input", () => { send.disabled = busy || !input.value.trim(); });
   form.addEventListener("submit", (event) => {
     event.preventDefault();

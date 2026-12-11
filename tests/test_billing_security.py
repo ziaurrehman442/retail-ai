@@ -47,6 +47,25 @@ class NimbusSecurityAndBillingTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201)
         return client, response.get_json()["csrf_token"]
 
+    def test_repeated_otp_request_reuses_recent_code_without_rate_limit_error(self):
+        client = nimbus.app.test_client()
+        email = "repeat-otp@example.test"
+
+        first_request = client.post("/api/auth/request-otp", json={"email": email})
+        self.assertEqual(first_request.status_code, 200)
+        first_code = self.codes[email]
+
+        repeated_request = client.post("/api/auth/request-otp", json={"email": email})
+        self.assertEqual(repeated_request.status_code, 200)
+        self.assertIn("existing code is still valid", repeated_request.get_json()["message"])
+        self.assertEqual(self.codes[email], first_code)
+
+        verification = client.post(
+            "/api/auth/verify-otp",
+            json={"email": email, "code": first_code},
+        )
+        self.assertEqual(verification.status_code, 201)
+
     def test_dns_must_be_public_and_connections_use_pinned_ip(self):
         nimbus.normalize_crawl_url("https://example.com")
         with self.assertRaises(ValueError):
@@ -391,6 +410,107 @@ class NimbusSecurityAndBillingTests(unittest.TestCase):
         self.assertIn("Roman Urdu", system_prompt)
         self.assertIn("same language as the visitor's latest message", system_prompt)
         self.assertIn("bilingual answer", system_prompt)
+
+    def test_public_voice_token_is_limited_to_configured_site_and_plan(self):
+        import base64
+
+        customer, customer_csrf = self.sign_in("voice-token@example.test")
+        site = customer.get("/api/sites").get_json()[0]
+        saved = customer.put(
+            f"/api/sites/{site['id']}",
+            headers={"X-CSRF-Token": customer_csrf},
+            json={
+                "name": "Voice token test",
+                "website": "voice.example.test",
+                "knowledge": "Our support email is help@example.test.",
+            },
+        )
+        self.assertEqual(saved.status_code, 200)
+        with patch.dict(
+            os.environ,
+            {
+                "LIVEKIT_PUBLIC_URL": "wss://voice.example.test",
+                "LIVEKIT_API_KEY": "test-livekit-key",
+                "LIVEKIT_API_SECRET": "test-livekit-secret-with-enough-length",
+            },
+        ):
+            csrf_rejected = customer.post(
+                "/api/voice/token",
+                json={"site_id": site["id"]},
+            )
+            response = customer.post(
+                "/api/voice/token",
+                headers={
+                    "Origin": "https://dashboard.example.test",
+                    "X-CSRF-Token": customer_csrf,
+                },
+                json={"site_id": site["id"]},
+            )
+
+        self.assertEqual(csrf_rejected.status_code, 403)
+        self.assertEqual(response.status_code, 200)
+        result = response.get_json()
+        claims = json.loads(
+            base64.urlsafe_b64decode(result["token"].split(".")[1] + "==")
+        )
+        agent_dispatch = claims["roomConfig"]["agents"][0]
+        metadata = json.loads(agent_dispatch["metadata"])
+        self.assertEqual(agent_dispatch["agentName"], "nexa-voice")
+        self.assertEqual(metadata["site_id"], site["id"])
+        self.assertTrue(metadata["request_id"])
+        with nimbus.connect_db() as connection:
+            count = connection.execute(
+                "SELECT COUNT(*) FROM chat_requests WHERE site_id = ?",
+                (site["id"],),
+            ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_voice_token_rejects_other_website_origins(self):
+        customer, customer_csrf = self.sign_in("voice-origin@example.test")
+        site = customer.get("/api/sites").get_json()[0]
+        saved = customer.put(
+            f"/api/sites/{site['id']}",
+            headers={"X-CSRF-Token": customer_csrf},
+            json={
+                "name": "Voice origin test",
+                "website": "voice.example.test",
+                "knowledge": "Business support details.",
+            },
+        )
+        self.assertEqual(saved.status_code, 200)
+        with patch.dict(
+            os.environ,
+            {
+                "LIVEKIT_PUBLIC_URL": "wss://voice.example.test",
+                "LIVEKIT_API_KEY": "test-livekit-key",
+                "LIVEKIT_API_SECRET": "test-livekit-secret-with-enough-length",
+            },
+        ):
+            response = nimbus.app.test_client().post(
+                "/api/voice/token",
+                headers={"Origin": "https://attacker.example"},
+                json={"site_id": site["id"]},
+            )
+        self.assertEqual(response.status_code, 403)
+
+    def test_voice_widget_bundle_and_cross_origin_preflight_are_served(self):
+        client = nimbus.app.test_client()
+        bundle = client.get("/voice-widget.js")
+        preflight = client.options(
+            "/api/voice/token",
+            headers={
+                "Origin": "https://store.example.test",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+        self.assertEqual(bundle.status_code, 200)
+        self.assertIn(b"startVoiceCall", bundle.data)
+        self.assertEqual(bundle.headers["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(preflight.status_code, 204)
+        self.assertEqual(preflight.headers["Access-Control-Allow-Origin"], "*")
+        bundle.close()
+        preflight.close()
 
     def test_response_latency_measures_time_to_first_text_not_stream_completion(self):
         customer, customer_csrf = self.sign_in("first-response@example.test")

@@ -1,0 +1,1 @@
+livekit-agents[openai,silero]~=1.8
